@@ -1,0 +1,125 @@
+# Shared settings for every run. Change values here, not inside scripts,
+# so all four runs (A, B, C, D) use the same protocol.
+
+model: Qwen/Qwen2.5-Coder-0.5B-Instruct
+seed: 0
+
+data:
+  dataset: google-research-datasets/mbpp
+  config: full              # 374 train, 90 validation, 500 test, 10 prompt
+  heldout_size: 150         # taken from train+validation, used for tuning only.
+                            # 60 gave a +/-12.6 point 95% CI, too wide to tune with.
+  splits_file: data/splits.json
+
+prompt:
+  # The model sees this many tests in the prompt; the sandbox checks all 3.
+  n_shown_tests: 1
+
+generation:
+  backend: auto             # auto | vllm | hf
+  max_new_tokens: 512
+  batch_size: 32            # hf backend only
+  eval:                     # greedy decoding for every evaluation
+    temperature: 0.0
+  sample:                   # sampling for self-training data (later tasks)
+    n: 8
+    temperature: 0.8
+    top_p: 0.95
+
+selftrain:
+  max_per_problem: 4        # distinct solutions kept per problem (Runs B and C)
+
+# Self-training fixes, compared on heldout (notebooks/self_training_fixes_colab.ipynb).
+# Fixed before any of them was run, so the best one isn't chosen after the fact.
+fixes:
+  sample_k: 32              # more attempts per training problem (was 8)
+  datasets:                 # examples kept per problem greedy already solves
+    B32: 4                  # more samples only
+    B32_weighted: 1         # mostly problems greedy gets wrong
+    B32_hard: 0             # only problems greedy gets wrong
+  learning_rates: [5.0e-4, 1.0e-4]
+  repeat_seeds: [1, 2]      # extra training seeds for the final comparison
+
+# Final experiments (notebooks/final_experiments_colab.ipynb). Rounds of B and
+# C with the chosen fix (32 samples, 1 example per problem greedy already
+# solves, lr 5e-4). Round k samples from round k-1's model (round 1 from the
+# base model) and trains a new LoRA from the base model. The round to report
+# for each run is chosen on heldout, before test is looked at.
+rounds:
+  n_rounds: 3
+  sample_k: 32
+  solved_cap: 1
+  learning_rate: 5.0e-4
+  runs:                     # run -> filter: B keeps passing samples, C keeps all
+    B: pass
+    C: none
+  repeat_seeds: [1, 2]      # extra training seeds for the chosen rounds and D
+
+# MBPP+ (EvalPlus): many more tests for the MBPP problems it covers, to catch
+# programs that only pass our 3 weak tests. Used for scoring only.
+evalplus:
+  dataset: evalplus/mbppplus
+  revision: b2d74c91837c3f2a20c1299ae98133cbe7cfa077
+  timeout_s: 20             # CPU seconds for all of a problem's extra tests
+  memory_mb: 2048
+
+# Extra experiments (notebooks/extra_experiments_colab.ipynb), fixed before
+# any of them was run:
+#   sampled_eval  the final models answer each test problem n times (sampling
+#                 settings above); averaging gives a less noisy pass@1 than one
+#                 greedy answer
+#   bigger        the same family at 1.5B: its base model as a yardstick, and
+#                 one round of A, B, C, D on it (round 1, chosen for B at 0.5B;
+#                 same data rules, learning rate and repeat seeds). Its runs are
+#                 named <run><tag>: A15, B15, C15, D15.
+sampled_eval:
+  n: 10
+  splits: [test]
+
+bigger:
+  model: Qwen/Qwen2.5-Coder-1.5B-Instruct
+  tag: "15"
+  batch_size: 1             # with grad_accum 16: same effective batch (16) as 0.5B
+  grad_accum: 16
+  gradient_checkpointing: true   # 1.5B weights + activations are tight on a T4
+
+# LoRA fine-tuning. Every run starts from the base model above. Tune
+# learning_rate and epochs on heldout with Run D (task 18), then use the
+# same values for B and C so the runs differ only in their data.
+train:
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+  learning_rate: 5.0e-4       # task 18: best of the 12-setting grid on heldout (results/D_tune)
+  epochs: 2
+  batch_size: 2             # 4 ran out of memory on a T4 with Run C's long failing samples
+  grad_accum: 8             # effective batch 16, as before; the loss is averaged over all
+                            # tokens of the 16 examples, so the update doesn't change
+  warmup_ratio: 0.05
+  gradient_checkpointing: false   # saves memory at about 30% more time
+  max_length: 1024          # prompt + response tokens
+
+# LiveCodeBench (task 25): competition problems released after the model, so
+# they can't have been in its training data. Qwen2.5-Coder was released
+# 2024-09-18; test5 covers Oct 2024 - Jan 2025 and test6 Jan - Apr 2025.
+livecodebench:
+  dataset: livecodebench/code_generation_lite
+  files: [test5.jsonl, test6.jsonl]
+  since: "2024-10-01"
+  max_new_tokens: 1024      # competition solutions are longer than MBPP's
+  max_model_len: 4096       # longest problem statement is about 1300 tokens
+  timeout_s: 6              # CPU seconds per test, as in LiveCodeBench
+
+sandbox:
+  timeout_s: 5              # CPU seconds per program (wall-clock backstop is 3x + 2s)
+  memory_mb: 1024
+  workers: 0                # 0 = one per CPU
+
+# Results are committed to the repo under results/. In Colab, pass
+# --output-dir with a Google Drive folder while running (survives disconnects);
+# the notebook's last cell copies them into results/ and pushes.
+output_dir: results
+
+# Fine-tuned models (about 1 GB each). Not committed; in Colab use /content/models.
+model_dir: checkpoints
